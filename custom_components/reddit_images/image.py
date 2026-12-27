@@ -211,9 +211,19 @@ class RedditImageEntity(ImageEntity):
             self._update_image,
             timedelta(minutes=self._interval),
         )
-        # Fetching the first image talks to the network and can take a while,
-        # so let Home Assistant finish starting up and load it in the background.
-        self._update_task = self.hass.async_create_task(self._update_image(None))
+        # Fetching the first image talks to the network and can take a while.
+        # Run it as a background task: Home Assistant waits for ordinary tasks
+        # before it finishes starting up, which would hold up every restart.
+        coro = self._update_image(None)
+        create_background_task = getattr(
+            self.hass, "async_create_background_task", None
+        )
+        if create_background_task is not None:
+            self._update_task = create_background_task(
+                coro, name=f"{DOMAIN} update {self._entry_id}"
+            )
+        else:
+            self._update_task = self.hass.async_create_task(coro)
 
     async def async_will_remove_from_hass(self) -> None:
         """Stop the timer when removed."""

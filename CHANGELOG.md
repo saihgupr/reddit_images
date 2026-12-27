@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-27
+
+### Fixed
+- The first image refresh now runs as a background task that Home Assistant does not wait for, so restarts no longer sit on "Finishing integration setup" while the archive fetch times out.
+
 ## [1.4] - 2026-12-27
 
 ### Added
