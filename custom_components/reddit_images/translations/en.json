@@ -3,7 +3,7 @@
         "step": {
             "user": {
                 "title": "Data source",
-                "description": "Reddit closed self-service API app creation in 2025, so a new Reddit app will not be approved for most personal setups. Leave the credentials empty to use the community Arctic Shift archive, which needs no account, or paste an approved app's client ID and secret to read listings straight from Reddit.",
+                "description": "Reddit closed self-service API app creation in 2025, so a new Reddit app will not be approved for most personal setups. Leave the credentials empty to use the community Reddit archives (Arctic Shift, with PullPush as a fallback), which need no account, or paste an approved app's client ID and secret to read listings straight from Reddit.",
                 "data": {
                     "source": "Data source",
                     "client_id": "Client ID (optional)",
@@ -35,7 +35,7 @@
         "step": {
             "init": {
                 "title": "Reddit Images options",
-                "description": "Update the data source, the Reddit app credentials or the subreddit settings. Leave the credentials empty to read from the community archive.",
+                "description": "Update the data source, the Reddit app credentials or the subreddit settings. Leave the credentials empty to read from the community archives.",
                 "data": {
                     "source": "Data source",
                     "client_id": "Client ID (optional)",
@@ -57,7 +57,7 @@
     "issues": {
         "invalid_auth": {
             "title": "Reddit rejected the app credentials",
-            "description": "Reddit rejected the app credentials for r/{subreddit}. The app may have been deleted or revoked, its secret reset, or the account that owns it suspended. Reddit Images keeps working: in Automatic mode it reads from the Arctic Shift archive, and images are still shown. Clear the client ID and secret in Configure to use the archive only, or request Data API access from Reddit and paste new credentials."
+            "description": "Reddit rejected the app credentials for r/{subreddit}. The app may have been deleted or revoked, its secret reset, or the account that owns it suspended. Reddit Images keeps working: in Automatic mode it reads from the community archives, and images are still shown. Clear the client ID and secret in Configure to use the archives only, or request Data API access from Reddit and paste new credentials."
         }
     }
 }

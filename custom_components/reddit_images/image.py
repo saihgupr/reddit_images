@@ -41,6 +41,7 @@ from .const import (
     DEFAULT_SOURCE,
     DOMAIN,
     MODE_TOP,
+    PULLPUSH_URL,
     SOURCE_ARCHIVE,
     SOURCE_REDDIT,
     TOKEN_URL,
@@ -54,6 +55,8 @@ IMAGE_HOSTS = ("i.redd.it", "preview.redd.it", "external-preview.redd.it")
 
 RETRY_DELAYS = (2, 5)
 MAX_CACHE_BYTES = 4 * 1024 * 1024
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=15, connect=5)
+DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=20, connect=5)
 
 
 async def _async_request(
@@ -66,6 +69,7 @@ async def _async_request(
     **kwargs: Any,
 ) -> aiohttp.ClientResponse | None:
     """Send a request, retrying transient network failures only."""
+    kwargs.setdefault("timeout", REQUEST_TIMEOUT)
     total = max(attempts, 1)
     for attempt in range(total):
         try:
@@ -178,6 +182,9 @@ class RedditImageEntity(ImageEntity):
         self._auth_issue_active = False
         self._fallback_logged = False
         self._failed_urls: set[str] = set()
+        self._candidate_urls: list[str] = []
+        self._update_lock = asyncio.Lock()
+        self._update_task: asyncio.Task | None = None
         self._store: Store[dict[str, Any]] = Store(
             hass, 1, f"{DOMAIN}.{self._entry_id}"
         )
@@ -199,18 +206,23 @@ class RedditImageEntity(ImageEntity):
                 self._subreddit,
             )
             return
-        await self._update_image(None)
         self._remove_update_listener = async_track_time_interval(
             self.hass,
             self._update_image,
             timedelta(minutes=self._interval),
         )
+        # Fetching the first image talks to the network and can take a while,
+        # so let Home Assistant finish starting up and load it in the background.
+        self._update_task = self.hass.async_create_task(self._update_image(None))
 
     async def async_will_remove_from_hass(self) -> None:
         """Stop the timer when removed."""
         if self._remove_update_listener:
             self._remove_update_listener()
             self._remove_update_listener = None
+        if self._update_task is not None:
+            self._update_task.cancel()
+            self._update_task = None
         await super().async_will_remove_from_hass()
 
     async def _async_load_cache(self) -> None:
@@ -223,6 +235,10 @@ class RedditImageEntity(ImageEntity):
 
         if not isinstance(cached, dict):
             return
+
+        urls = cached.get("urls")
+        if isinstance(urls, list):
+            self._candidate_urls = [url for url in urls if isinstance(url, str)]
 
         url = cached.get("url")
         encoded = cached.get("image_b64")
@@ -248,17 +264,21 @@ class RedditImageEntity(ImageEntity):
         ) or dt_util.utcnow()
         self.async_write_ha_state()
 
-    async def _async_save_cache(self, image_bytes: bytes) -> None:
-        """Persist the current image so it survives a restart."""
+    async def _async_save_cache(self, image_bytes: bytes | None = None) -> None:
+        """Persist the current image and its candidates so they survive a restart."""
+        if image_bytes is None:
+            image_bytes = self._current_image_bytes
         if not self._current_image_url:
             return
 
-        payload = {
+        payload: dict[str, Any] = {
             "url": self._current_image_url,
             "content_type": self._attr_content_type,
-            "image_b64": base64.b64encode(image_bytes).decode("ascii"),
+            "urls": self._candidate_urls,
             "last_updated": dt_util.utcnow().isoformat(),
         }
+        if image_bytes is not None:
+            payload["image_b64"] = base64.b64encode(image_bytes).decode("ascii")
         if len(json.dumps(payload)) > MAX_CACHE_BYTES:
             _LOGGER.debug(
                 "Skipping cached Reddit image for r/%s: payload is larger than 4 MB",
@@ -342,25 +362,24 @@ class RedditImageEntity(ImageEntity):
         """Return candidate posts from the configured source."""
         if self._source == SOURCE_ARCHIVE:
             self._clear_invalid_auth()
-            return await self._async_fetch_archive()
-
-        if self._has_credentials:
+        elif self._has_credentials:
             children = await self._async_fetch_reddit()
-            if children:
-                return children
-            if self._source == SOURCE_REDDIT:
+            if children or self._source == SOURCE_REDDIT:
                 return children
             if not self._fallback_logged:
                 self._fallback_logged = True
                 _LOGGER.warning(
-                    "Reddit did not return posts for r/%s, so the Arctic Shift "
-                    "archive is used instead",
+                    "Reddit did not return posts for r/%s, so the archives are "
+                    "used instead",
                     self._subreddit,
                 )
         else:
             self._clear_invalid_auth()
 
-        return await self._async_fetch_archive()
+        children = await self._async_fetch_archive()
+        if children is not None:
+            return children
+        return await self._async_fetch_pullpush()
 
     async def _async_fetch_reddit(self) -> list[dict] | None:
         """Fetch the top posts of the day through the Reddit OAuth API."""
@@ -412,45 +431,60 @@ class RedditImageEntity(ImageEntity):
 
         return None
 
-    async def _async_fetch_archive(self) -> list[dict] | None:
-        """Fetch recent posts from the Arctic Shift archive.
+    async def _async_fetch_archive_posts(
+        self, url: str, params: dict[str, Any], name: str
+    ) -> list[dict] | None:
+        """Fetch recent posts from a community archive and rank them by score.
 
-        The archive needs no account and keeps working when Reddit rejects an
-        app, so it is the default when no approved Reddit app is available.
-        Scores are only settled for older posts; recent ones may still read 1.
+        The archives need no account and keep working when Reddit rejects an
+        app, so they are the default when no approved Reddit app is available.
+        Their scores are only settled for older posts; recent ones may still
+        read 1.
         """
         session = async_get_clientsession(self.hass)
-        params = {
-            "subreddit": self._subreddit,
-            "limit": ARCHIVE_LIMIT,
-            "sort": "desc",
-            "fields": ARCHIVE_FIELDS,
-        }
-        response = await _async_request(
-            session,
-            "get",
-            ARCHIVE_URL,
-            params=params,
-            headers={"User-Agent": USER_AGENT},
-            error_message=(
-                f"Error fetching r/{self._subreddit} from the Arctic Shift archive: %s"
-            ),
-        )
-        if response is None:
-            return None
+        for attempt in range(2):
+            response = await _async_request(
+                session,
+                "get",
+                url,
+                params=params,
+                headers={"User-Agent": USER_AGENT},
+                error_message=f"Error fetching r/{self._subreddit} from {name}: %s",
+            )
+            if response is None:
+                return None
 
-        try:
-            async with response:
-                if response.status != 200:
-                    _LOGGER.warning(
-                        "Arctic Shift returned %s for r/%s",
+            try:
+                async with response:
+                    if response.status == 200:
+                        payload = await response.json()
+                        break
+                    if response.status < 500 or attempt:
+                        _LOGGER.warning(
+                            "%s returned %s for r/%s",
+                            name,
+                            response.status,
+                            self._subreddit,
+                        )
+                        return None
+                    _LOGGER.debug(
+                        "%s returned %s for r/%s, trying again",
+                        name,
                         response.status,
                         self._subreddit,
                     )
-                    return None
-                payload = await response.json()
-        except Exception as err:
-            _LOGGER.error("Error reading the Arctic Shift response: %s", err)
+            except Exception as err:
+                _LOGGER.error("Error reading the %s response: %s", name, err)
+                return None
+
+            await asyncio.sleep(RETRY_DELAYS[0])
+
+        if not isinstance(payload, dict):
+            return None
+        if error := payload.get("error"):
+            _LOGGER.warning(
+                "%s reported an error for r/%s: %s", name, self._subreddit, error
+            )
             return None
 
         posts = [post for post in payload.get("data") or [] if isinstance(post, dict)]
@@ -458,6 +492,32 @@ class RedditImageEntity(ImageEntity):
             return []
         posts.sort(key=lambda post: post.get("score") or 0, reverse=True)
         return [{"data": post} for post in posts]
+
+    async def _async_fetch_archive(self) -> list[dict] | None:
+        """Fetch recent posts from the Arctic Shift archive."""
+        return await self._async_fetch_archive_posts(
+            ARCHIVE_URL,
+            {
+                "subreddit": self._subreddit,
+                "limit": ARCHIVE_LIMIT,
+                "sort": "desc",
+                "fields": ARCHIVE_FIELDS,
+            },
+            "Arctic Shift",
+        )
+
+    async def _async_fetch_pullpush(self) -> list[dict] | None:
+        """Fetch recent posts from PullPush when Arctic Shift is unreachable."""
+        return await self._async_fetch_archive_posts(
+            PULLPUSH_URL,
+            {
+                "subreddit": self._subreddit,
+                "size": min(max(self._limit, 1), ARCHIVE_LIMIT),
+                "sort": "desc",
+                "sort_type": "created_utc",
+            },
+            "PullPush",
+        )
 
     def _best_image_url(self, post: dict) -> str | None:
         """Pick the highest resolution image URL from a post."""
@@ -487,42 +547,80 @@ class RedditImageEntity(ImageEntity):
 
         return None
 
+    def _pick_url(self, urls: list[str], fresh: bool) -> str:
+        """Choose the next image, moving on from the one on screen when possible."""
+        if self._selection_mode == MODE_TOP and fresh:
+            return urls[0]
+
+        choices = [url for url in urls if url != self._current_image_url]
+        if not choices:
+            return urls[0]
+        if self._selection_mode == MODE_TOP:
+            return choices[0]
+        return random.choice(choices)
+
     async def _update_image(self, now) -> None:
         """Pick a new image from the subreddit's top posts."""
+        async with self._update_lock:
+            await self._async_update_image(now)
+
+    async def _async_update_image(self, now) -> None:
+        """Fetch the listing, then show a new image once it has downloaded."""
         if now is not None:
             # A scheduled refresh starts with a clean slate.
             self._failed_urls.clear()
 
         children = await self._async_fetch_listing()
-        if children is None:
-            return
+        urls: list[str] = []
+        if children is not None:
+            for child in children:
+                post = child.get("data") or {}
+                if post.get("stickied"):
+                    continue
+                url = self._best_image_url(post)
+                if url and url not in urls and url not in self._failed_urls:
+                    urls.append(url)
 
-        urls = []
-        for child in children:
-            post = child.get("data") or {}
-            if post.get("stickied"):
-                continue
-            url = self._best_image_url(post)
-            if url and url not in urls and url not in self._failed_urls:
-                urls.append(url)
+            if urls:
+                if urls != self._candidate_urls:
+                    self._candidate_urls = urls
+                    await self._async_save_cache()
+            else:
+                _LOGGER.warning(
+                    "No valid images found in top %s posts of r/%s",
+                    self._limit,
+                    self._subreddit,
+                )
 
-        if not urls:
-            _LOGGER.warning(
-                "No valid images found in top %s posts of r/%s",
-                self._limit,
-                self._subreddit,
-            )
-            return
+        fresh = bool(urls)
+        if not fresh:
+            # Every listing source failed: keep the card moving with the
+            # candidates found by the last successful fetch.
+            urls = [url for url in self._candidate_urls if url not in self._failed_urls]
 
-        new_url = urls[0] if self._selection_mode == MODE_TOP else random.choice(urls)
-        if new_url != self._current_image_url:
-            self._current_image_url = new_url
-            self._current_image_bytes = None
-        self._last_image_update = dt_util.utcnow()
-        self.async_write_ha_state()
+        while urls:
+            new_url = self._pick_url(urls, fresh)
+            if new_url == self._current_image_url and self._current_image_bytes:
+                return
+
+            image_bytes = await self._async_download(new_url)
+            if image_bytes is not None:
+                # Switch only once the new picture is in hand, so the card
+                # keeps showing the current image instead of going grey.
+                self._current_image_url = new_url
+                self._current_image_bytes = image_bytes
+                self._attr_content_type = _content_type(image_bytes)
+                self._last_image_update = dt_util.utcnow()
+                await self._async_save_cache(image_bytes)
+                self.async_write_ha_state()
+                return
+
+            # The post may have been removed from Reddit. Try another one.
+            self._failed_urls.add(new_url)
+            urls.remove(new_url)
 
     async def _async_download(self, url: str) -> bytes | None:
-        """Download one image and cache its bytes."""
+        """Download one image."""
         session = async_get_clientsession(self.hass)
         response = await _async_request(
             session,
@@ -530,6 +628,7 @@ class RedditImageEntity(ImageEntity):
             url,
             headers={"User-Agent": USER_AGENT},
             attempts=2,
+            timeout=DOWNLOAD_TIMEOUT,
             error_message="Error downloading Reddit image: %s",
         )
         if response is None:
@@ -538,11 +637,7 @@ class RedditImageEntity(ImageEntity):
         try:
             async with response:
                 if response.status == 200:
-                    image_bytes = await response.read()
-                    self._current_image_bytes = image_bytes
-                    self._attr_content_type = _content_type(image_bytes)
-                    await self._async_save_cache(image_bytes)
-                    return image_bytes
+                    return await response.read()
                 _LOGGER.warning(
                     "Reddit image download failed with %s: %s", response.status, url
                 )
@@ -563,6 +658,9 @@ class RedditImageEntity(ImageEntity):
             url = self._current_image_url
             image_bytes = await self._async_download(url)
             if image_bytes:
+                self._current_image_bytes = image_bytes
+                self._attr_content_type = _content_type(image_bytes)
+                await self._async_save_cache(image_bytes)
                 return image_bytes
 
             # The post may have been removed from Reddit. Try another one.

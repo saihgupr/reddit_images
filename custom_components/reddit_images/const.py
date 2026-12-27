@@ -35,3 +35,6 @@ ARCHIVE_LIMIT = 100
 ARCHIVE_FIELDS = (
     "id,title,score,created_utc,url,over_18,post_hint,num_comments,author"
 )
+
+# Second community archive, tried when Arctic Shift is unreachable.
+PULLPUSH_URL = "https://api.pullpush.io/reddit/search/submission/"

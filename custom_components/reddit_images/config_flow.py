@@ -51,8 +51,8 @@ SELECTION_MODE_OPTIONS = {
 }
 
 SOURCE_OPTIONS = {
-    SOURCE_AUTO: "Automatic (Reddit app if it works, otherwise the archive)",
-    SOURCE_ARCHIVE: "Archive only (no Reddit app needed)",
+    SOURCE_AUTO: "Automatic (Reddit app if it works, otherwise the archives)",
+    SOURCE_ARCHIVE: "Archives only (no Reddit app needed)",
     SOURCE_REDDIT: "Reddit API only (approved app required)",
 }
 

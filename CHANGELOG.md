@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.4] - 2026-12-27
+
+### Added
+- PullPush is used as a second community archive when Arctic Shift is unreachable, so new posts are still found while Arctic Shift is down.
+- The image candidates from the last successful fetch are saved with the cached image and survive a restart.
+
+### Fixed
+- The image no longer stays on the same picture for days when every listing source fails: the integration rotates through the images it already found, and picks a different image than the one on screen whenever it can.
+- An error reply from an archive (`data: null` with an `error` message) is now logged as an archive error instead of being reported as "No valid images found".
+- Integration setup no longer waits for the first image fetch, so Home Assistant starts without hanging on "Setting up Reddit Images".
+- Listing and image requests now have explicit timeouts (15 s and 20 s) instead of the session default.
+- A new image is downloaded before it replaces the current one, so the card keeps showing the old picture instead of going grey while a slow image loads.
+
 ## [1.3] - 2026-11-24
 
 ### Added
